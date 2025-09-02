@@ -1,0 +1,27 @@
+# Build and Release Folders
+bin-debug/
+bin-release/
+[Oo]bj/
+[Bb]in/
+
+# Other files and folders
+.settings/
+
+# Executables
+*.swf
+*.air
+*.ipa
+*.apk
+
+# Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
+# should NOT be excluded as they contain compiler settings and other important
+# information for Eclipse / Flash Builder.
+/.vs
+/IoTGateway/wwwroot/3d
+/IoTGateway/iotgateway.db-wal
+/IoTGateway/iotgateway.db-shm
+/IoTGateway/Properties/PublishProfiles/FolderProfile.pubxml
+/IoTGateway/Properties/PublishProfiles/FolderProfile.pubxml.user
+/IoTGateway/IoTGateway.csproj.user
+/IoTGateway/.config
+*.ps1
