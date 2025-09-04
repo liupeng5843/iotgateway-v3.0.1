@@ -112,6 +112,68 @@ namespace OPC.UaClient
 
         #endregion
 
+        [Method("批量读OPCUa", description: "批量读取多个OPCUa节点")]
+        public List<DriverReturnValueModel> ReadNodes(List<DriverAddressIoArgModel> ioArgs)
+        {
+            var results = new List<DriverReturnValueModel>();
+            
+            if (!IsConnected)
+            {
+                return ioArgs.Select(arg => new DriverReturnValueModel 
+                { 
+                    StatusType = VaribaleStatusTypeEnum.Bad,
+                    Message = "连接失败" 
+                }).ToList();
+            }
+
+            try
+            {
+                // 准备节点ID列表
+                var nodeIds = ioArgs.Select(arg => new NodeId(WebUtility.HtmlDecode(arg.Address))).ToList();
+                
+                // 批量读取
+                var dataValues = _opcUaClient?.ReadNodes(nodeIds.ToArray());
+                
+                if (dataValues != null)
+                {
+                    for (int i = 0; i < ioArgs.Count; i++)
+                    {
+                        var ret = new DriverReturnValueModel { StatusType = VaribaleStatusTypeEnum.Good };
+                        
+                        if (i < dataValues.Count && DataValue.IsGood(dataValues[i]))
+                        {
+                            ret.Value = dataValues[i]?.Value ?? string.Empty;
+                        }
+                        else
+                        {
+                            ret.StatusType = VaribaleStatusTypeEnum.Bad;
+                            ret.Message = $"读取节点失败: {ioArgs[i].Address}";
+                        }
+                        
+                        results.Add(ret);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "批量读取节点失败");
+                return ioArgs.Select(arg => new DriverReturnValueModel 
+                { 
+                    StatusType = VaribaleStatusTypeEnum.Bad,
+                    Message = $"批量读取失败,{ex.Message}" 
+                }).ToList();
+            }
+
+            return results;
+        }
+
+        [Method("批量读取", description: "通用批量读取方法")]
+        public List<DriverReturnValueModel> ReadBatch(List<DriverAddressIoArgModel> ioArgs)
+        {
+            // 复用 ReadNodes 的实现
+            return ReadNodes(ioArgs);
+        }
+
         [Method("读OPCUa", description: "读OPCUa节点")]
         public DriverReturnValueModel ReadNode(DriverAddressIoArgModel ioArg)
         {
@@ -124,7 +186,7 @@ namespace OPC.UaClient
                     var address = WebUtility.HtmlDecode(ioArg.Address);
                     var dataValue = _opcUaClient?.ReadNode(new NodeId(address));
                     if (DataValue.IsGood(dataValue))
-                        ret.Value = dataValue?.Value;
+                        ret.Value = dataValue?.Value ?? string.Empty;
                 }
                 catch (Exception ex)
                 {

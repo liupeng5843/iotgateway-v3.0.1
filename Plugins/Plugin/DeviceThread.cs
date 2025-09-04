@@ -40,14 +40,28 @@ namespace Plugin
             _mqttServer = mqttServer;
             MethodDelegates = new Dictionary<string, Func<DriverAddressIoArgModel, DriverReturnValueModel>>();
 
-            // 将带有 MethodAttribute 的方法转换为委托，存入字典，提升调用效率
+            // 将带有 MethodAttribute 的单个读取方法转换为委托，存入字典，提升调用效率
             foreach (var methodInfo in Driver.GetType().GetMethods().Where(x => x.GetCustomAttribute(typeof(MethodAttribute)) != null))
             {
                 try
                 {
-                    var del = (Func<DriverAddressIoArgModel, DriverReturnValueModel>)Delegate.CreateDelegate(
-                        typeof(Func<DriverAddressIoArgModel, DriverReturnValueModel>), Driver, methodInfo);
-                    MethodDelegates[methodInfo.Name] = del;
+                    // 检查方法签名是否为单个读取方法：参数为 DriverAddressIoArgModel，返回值为 DriverReturnValueModel
+                    var parameters = methodInfo.GetParameters();
+                    var returnType = methodInfo.ReturnType;
+                    
+                    if (parameters.Length == 1 && 
+                        parameters[0].ParameterType == typeof(DriverAddressIoArgModel) &&
+                        returnType == typeof(DriverReturnValueModel))
+                    {
+                        var del = (Func<DriverAddressIoArgModel, DriverReturnValueModel>)Delegate.CreateDelegate(
+                            typeof(Func<DriverAddressIoArgModel, DriverReturnValueModel>), Driver, methodInfo);
+                        MethodDelegates[methodInfo.Name] = del;
+                    }
+                    else
+                    {
+                        // 跳过批量读取方法，它们有不同的签名
+                        _logger.LogDebug($"跳过批量方法 {methodInfo.Name}，签名不匹配单个读取方法");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -93,6 +107,8 @@ namespace Plugin
                     {
                         if (Driver.IsConnected)
                         {
+                            var startTime = DateTime.Now;
+                            
                             foreach (var group in Device.DeviceVariables
                                      .Where(x => x.ProtectType != ProtectTypeEnum.WriteOnly)
                                      .GroupBy(x => x.Alias))
@@ -131,13 +147,17 @@ namespace Plugin
                                         payLoad.TS = (long)(DateTime.UtcNow - _tsStartDt).TotalMilliseconds;
                                         payLoad.DeviceStatus = DeviceStatusTypeEnum.Good;
                                         sendModel[deviceName] = new List<PayLoad> { payLoad };
-                                        await _messageService.PublishTelemetryAsync(deviceName, Device, sendModel);
+                                        await (_messageService?.PublishTelemetryAsync(deviceName, Device, sendModel) ?? Task.CompletedTask);
                                     }
 
                                     if (group.Any(x => x.StatusType == VaribaleStatusTypeEnum.Bad))
                                         _messageService?.DeviceDisconnected(deviceName, Device);
                                 }
                             }
+
+                            // 记录循环耗时
+                            var cycleTime = (long)(DateTime.Now - startTime).TotalMilliseconds;
+                            _logger.LogDebug($"设备[{Device.DeviceName}]读取周期耗时: {cycleTime}ms");
 
                             // 若所有变量状态异常且连接仍正常，则关闭连接
                             if (Device.DeviceVariables.All(x => x.StatusType != VaribaleStatusTypeEnum.Good) && Driver.IsConnected)
@@ -181,94 +201,367 @@ namespace Plugin
         {
             if (!variables.Any())
                 return;
-            foreach (var item in variables.OrderBy(x => x.Index))
-            {
-                var ret = new DriverReturnValueModel();
-                var ioarg = new DriverAddressIoArgModel
-                {
-                    ID = item.ID,
-                    Address = item.DeviceAddress,
-                    ValueType = item.DataType,
-                    EndianType = item.EndianType
-                };
 
-                if (!MethodDelegates.TryGetValue(item.Method, out var methodDelegate))
+            var totalVariables = variables.Count;
+            
+            // 优化策略选择：
+            // 1. 变量数量 > 阈值 且 支持批量读取 -> 使用批量读取
+            // 2. 变量数量 > 阈值 但不支持批量读取 -> 使用优化的并行读取  
+            // 3. 变量数量 <= 阈值 -> 使用普通并行读取
+            
+            if (totalVariables > PerformanceConfig.OptimizationThreshold && SupportsBlockRead())
+            {
+                await ReadVariablesInBatchAsync(variables, payLoad, mqttServer, token);
+            }
+            else
+            {
+                await ReadVariablesInParallelAsync(variables, payLoad, mqttServer, token);
+            }
+        }
+
+        private bool SupportsBlockRead()
+        {
+            // 检查驱动是否支持批量读取
+            if (!Device.DeviceVariables.Any())
+                return false;
+
+            // 首先检查变量数量是否达到优化阈值
+            var totalVariables = Device.DeviceVariables.Count(x => x.ProtectType != ProtectTypeEnum.WriteOnly);
+            if (totalVariables <= PerformanceConfig.OptimizationThreshold)
+            {
+                return false;
+            }
+
+            // 获取所有不同的Method
+            var methods = Device.DeviceVariables
+                .Where(x => x.ProtectType != ProtectTypeEnum.WriteOnly)
+                .Select(x => x.Method)
+                .Distinct()
+                .ToList();
+
+            // 检查是否至少有一个方法支持批量读取
+            var supportedMethods = new List<string>();
+            foreach (var method in methods)
+            {
+                var batchMethodName = GetBatchMethodName(method);
+                if (TryGetBatchMethod(batchMethodName, out _))
                 {
-                    ret.StatusType = VaribaleStatusTypeEnum.MethodError;
+                    supportedMethods.Add($"{method}->{batchMethodName}");
+                }
+            }
+
+            var hasBatchSupport = supportedMethods.Any();
+            
+            if (hasBatchSupport)
+            {
+                _logger.LogInformation($"设备[{Device.DeviceName}]启用批量读取 - 变量数:{totalVariables}");
+            }
+
+            return hasBatchSupport;
+        }
+
+        private async Task ReadVariablesInBatchAsync(List<DeviceVariable> variables, PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
+        {
+            // 按照 Method 分组，支持不同的读取方法
+            var methodGroups = variables.GroupBy(v => v.Method).ToList();
+            
+            foreach (var methodGroup in methodGroups)
+            {
+                var method = methodGroup.Key;
+                var methodVariables = methodGroup.ToList();
+                
+                // 尝试找到对应的批量读取方法
+                var batchMethodName = GetBatchMethodName(method);
+                var hasBatchMethod = TryGetBatchMethod(batchMethodName, out var batchMethodDelegate);
+                
+                if (hasBatchMethod && batchMethodDelegate != null)
+                {
+                    // 使用批量读取方法
+                    await ExecuteBatchRead(methodVariables, batchMethodDelegate, payLoad, mqttServer, token);
                 }
                 else
                 {
+                    // 回退到单个读取的并行方式
+                    await ReadVariablesInParallelByMethod(methodVariables, method, payLoad, mqttServer, token);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 根据单个读取方法名获取对应的批量读取方法名
+        /// </summary>
+        private string GetBatchMethodName(string singleMethodName)
+        {
+            // 使用配置中的映射规则
+            var batchMethodMapping = PerformanceConfig.GetBatchMethodMappings();
+
+            return batchMethodMapping.TryGetValue(singleMethodName, out var batchMethod) 
+                ? batchMethod 
+                : singleMethodName + "s"; // 默认规则：在方法名后加 "s"
+        }
+
+        /// <summary>
+        /// 尝试获取批量读取方法的委托
+        /// </summary>
+        private bool TryGetBatchMethod(string batchMethodName, out Func<List<DriverAddressIoArgModel>, List<DriverReturnValueModel>>? batchDelegate)
+        {
+            batchDelegate = null;
+            
+            try
+            {
+                var batchMethodInfo = Driver.GetType().GetMethod(batchMethodName);
+                if (batchMethodInfo != null)
+                {
+                    // 检查方法签名是否正确
+                    var parameters = batchMethodInfo.GetParameters();
+                    var returnType = batchMethodInfo.ReturnType;
+                    
+                    if (parameters.Length == 1 && 
+                        parameters[0].ParameterType == typeof(List<DriverAddressIoArgModel>) &&
+                        returnType == typeof(List<DriverReturnValueModel>))
+                    {
+                        batchDelegate = (Func<List<DriverAddressIoArgModel>, List<DriverReturnValueModel>>)
+                            Delegate.CreateDelegate(typeof(Func<List<DriverAddressIoArgModel>, List<DriverReturnValueModel>>), Driver, batchMethodInfo);
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, $"无法创建批量方法委托: {batchMethodName}");
+            }
+            
+            return false;
+        }
+
+        /// <summary>
+        /// 执行批量读取
+        /// </summary>
+        private async Task ExecuteBatchRead(List<DeviceVariable> variables, 
+            Func<List<DriverAddressIoArgModel>, List<DriverReturnValueModel>> batchMethod,
+            PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
+        {
+            try
+            {
+                var ioArgs = variables.Select(v => new DriverAddressIoArgModel
+                {
+                    ID = v.ID,
+                    Address = v.DeviceAddress,
+                    ValueType = v.DataType,
+                    EndianType = v.EndianType
+                }).ToList();
+
+                var results = batchMethod(ioArgs);
+
+                // 处理批量读取结果
+                if (results != null)
+                {
+                    for (int i = 0; i < variables.Count && i < results.Count; i++)
+                    {
+                        var item = variables[i];
+                        var ret = results[i];
+                        ret.Timestamp = DateTime.Now;
+
+                        ProcessVariableResult(item, ret, payLoad, mqttServer, token);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, $"批量读取执行失败，回退到并行读取");
+                await ReadVariablesInParallelByMethod(variables, variables.First().Method, payLoad, mqttServer, token);
+            }
+        }
+
+        /// <summary>
+        /// 按方法并行读取变量（单个读取的并行版本）
+        /// </summary>
+        private async Task ReadVariablesInParallelByMethod(List<DeviceVariable> variables, string method,
+            PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
+        {
+            if (!MethodDelegates.TryGetValue(method, out var methodDelegate))
+            {
+                _logger.LogWarning($"未找到方法委托: {method}");
+                return;
+            }
+
+            var driverTypeName = Driver.GetType().Name;
+            var batchSize = PerformanceConfig.GetRecommendedBatchSize(driverTypeName);
+            var delayMs = PerformanceConfig.GetRecommendedDelay(driverTypeName);
+            
+            var variableBatches = variables.OrderBy(x => x.Index)
+                .Select((item, index) => new { item, index })
+                .GroupBy(x => x.index / batchSize)
+                .Select(g => g.Select(x => x.item).ToList())
+                .ToList();
+
+            foreach (var batch in variableBatches)
+            {
+                // 并行读取一批变量
+                var readTasks = batch.Select(item => Task.Run(() =>
+                {
+                    var ret = new DriverReturnValueModel();
+                    var ioarg = new DriverAddressIoArgModel
+                    {
+                        ID = item.ID,
+                        Address = item.DeviceAddress,
+                        ValueType = item.DataType,
+                        EndianType = item.EndianType
+                    };
+
                     try
                     {
                         ret = methodDelegate(ioarg);
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogError(ex, $"调用方法 {item.Method} 异常");
+                        _logger.LogError(ex, $"调用方法 {method} 异常");
                         ret.StatusType = VaribaleStatusTypeEnum.MethodError;
                     }
-                }
 
-                ret.Timestamp = DateTime.Now;
-                item.EnqueueVariable(ret.Value);
+                    ret.Timestamp = DateTime.Now;
+                    return new { Variable = item, Result = ret };
+                }, token)).ToArray();
 
-                if (ret.StatusType == VaribaleStatusTypeEnum.Good && !string.IsNullOrWhiteSpace(item.Expressions?.Trim()))
+                // 等待当前批次完成
+                var batchResults = await Task.WhenAll(readTasks);
+
+                // 处理结果
+                foreach (var result in batchResults)
                 {
-                    var expressionText = DealMysqlStr(item.Expressions)
-                        .Replace("raw",
-                            item.Values[0] is bool
-                                ? $"Convert.ToBoolean(\"{item.Values[0]}\")"
-                                : item.Values[0]?.ToString())
-                        .Replace("$v",
-                            item.Values[0] is bool
-                                ? $"Convert.ToBoolean(\"{item.Values[0]}\")"
-                                : item.Values[0]?.ToString())
-                        .Replace("$pv",
-                            item.Values[1] is bool
-                                ? $"Convert.ToBoolean(\"{item.Values[1]}\")"
-                                : item.Values[1]?.ToString())
-                        .Replace("$ppv",
-                            item.Values[2] is bool
-                                ? $"Convert.ToBoolean(\"{item.Values[2]}\")"
-                                : item.Values[2]?.ToString());
-
-                    try
-                    {
-                        ret.CookedValue = _interpreter!.Eval(expressionText);
-                    }
-                    catch (Exception)
-                    {
-                        ret.Message = $"表达式错误：{expressionText}";
-                        ret.StatusType = VaribaleStatusTypeEnum.ExpressionError;
-                    }
+                    ProcessVariableResult(result.Variable, result.Result, payLoad, mqttServer, token);
                 }
-                else
+
+                // 批次间的小延时，避免过载设备
+                if (variableBatches.Count > 1)
+                    await Task.Delay(delayMs, token);
+            }
+        }
+
+        private void ProcessVariableResult(DeviceVariable item, DriverReturnValueModel ret, PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
+        {
+            item.EnqueueVariable(ret.Value);
+
+            // 表达式处理
+            if (ret.StatusType == VaribaleStatusTypeEnum.Good && !string.IsNullOrWhiteSpace(item.Expressions?.Trim()))
+            {
+                var expressionText = DealMysqlStr(item.Expressions)
+                    .Replace("raw",
+                        item.Values[0] is bool
+                            ? $"Convert.ToBoolean(\"{item.Values[0]}\")"
+                            : item.Values[0]?.ToString())
+                    .Replace("$v",
+                        item.Values[0] is bool
+                            ? $"Convert.ToBoolean(\"{item.Values[0]}\")"
+                            : item.Values[0]?.ToString())
+                    .Replace("$pv",
+                        item.Values[1] is bool
+                            ? $"Convert.ToBoolean(\"{item.Values[1]}\")"
+                            : item.Values[1]?.ToString())
+                    .Replace("$ppv",
+                        item.Values[2] is bool
+                            ? $"Convert.ToBoolean(\"{item.Values[2]}\")"
+                            : item.Values[2]?.ToString());
+
+                try
                 {
-                    ret.CookedValue = ret.Value;
+                    ret.CookedValue = _interpreter!.Eval(expressionText);
                 }
+                catch (Exception)
+                {
+                    ret.Message = $"表达式错误：{expressionText}";
+                    ret.StatusType = VaribaleStatusTypeEnum.ExpressionError;
+                }
+            }
+            else
+            {
+                ret.CookedValue = ret.Value;
+            }
 
-                item.EnqueueCookedVariable(ret.CookedValue);
+            item.EnqueueCookedVariable(ret.CookedValue);
+            if (payLoad.Values != null)
                 payLoad.Values[item.Name] = ret.CookedValue;
-                ret.VarId = item.ID;
-                item.Value = ret.Value;
-                item.CookedValue = ret.CookedValue;
-                item.StatusType = ret.StatusType;
-                item.Timestamp = ret.Timestamp;
-                item.Message = ret.Message;
+            ret.VarId = item.ID;
+            item.Value = ret.Value;
+            item.CookedValue = ret.CookedValue;
+            item.StatusType = ret.StatusType;
+            item.Timestamp = ret.Timestamp;
+            item.Message = ret.Message;
 
-                // 当变量值发生变化时，通过 MQTT 推送消息（用于前端展示）
-                if (JsonConvert.SerializeObject(item.Values[1]) != JsonConvert.SerializeObject(item.Values[0]) ||
-                    JsonConvert.SerializeObject(item.CookedValues[1]) != JsonConvert.SerializeObject(item.CookedValues[0]))
+            // 当变量值发生变化时，通过 MQTT 推送消息（用于前端展示）
+            if (JsonConvert.SerializeObject(item.Values[1]) != JsonConvert.SerializeObject(item.Values[0]) ||
+                JsonConvert.SerializeObject(item.CookedValues[1]) != JsonConvert.SerializeObject(item.CookedValues[0]))
+            {
+                var msgInternal = new InjectedMqttApplicationMessage(
+                    new MqttApplicationMessage()
+                    {
+                        Topic = $"internal/v1/gateway/telemetry/{Device.DeviceName}/{item.Name}",
+                        PayloadSegment = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(ret))
+                    });
+                // 异步注入消息，不等待结果
+                _ = Task.Run(() => mqttServer.InjectApplicationMessage(msgInternal), token);
+            }
+        }
+
+        private async Task ReadVariablesInParallelAsync(List<DeviceVariable> variables, PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
+        {
+            var driverTypeName = Driver.GetType().Name;
+            var batchSize = PerformanceConfig.GetRecommendedBatchSize(driverTypeName);
+            var delayMs = PerformanceConfig.GetRecommendedDelay(driverTypeName);
+            
+            var variableBatches = variables.OrderBy(x => x.Index)
+                .Select((item, index) => new { item, index })
+                .GroupBy(x => x.index / batchSize)
+                .Select(g => g.Select(x => x.item).ToList())
+                .ToList();
+
+            foreach (var batch in variableBatches)
+            {
+                // 并行读取一批变量
+                var readTasks = batch.Select(item => Task.Run(() =>
                 {
-                    var msgInternal = new InjectedMqttApplicationMessage(
-                        new MqttApplicationMessage()
+                    var ret = new DriverReturnValueModel();
+                    var ioarg = new DriverAddressIoArgModel
+                    {
+                        ID = item.ID,
+                        Address = item.DeviceAddress,
+                        ValueType = item.DataType,
+                        EndianType = item.EndianType
+                    };
+
+                    if (!MethodDelegates.TryGetValue(item.Method, out var methodDelegate))
+                    {
+                        ret.StatusType = VaribaleStatusTypeEnum.MethodError;
+                    }
+                    else
+                    {
+                        try
                         {
-                            Topic = $"internal/v1/gateway/telemetry/{Device.DeviceName}/{item.Name}",
-                            PayloadSegment = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(ret))
-                        });
-                    mqttServer.InjectApplicationMessage(msgInternal);
+                            ret = methodDelegate(ioarg);
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(ex, $"调用方法 {item.Method} 异常");
+                            ret.StatusType = VaribaleStatusTypeEnum.MethodError;
+                        }
+                    }
+
+                    ret.Timestamp = DateTime.Now;
+                    return new { Variable = item, Result = ret };
+                }, token)).ToArray();
+
+                // 等待当前批次完成
+                var batchResults = await Task.WhenAll(readTasks);
+
+                // 处理结果
+                foreach (var result in batchResults)
+                {
+                    ProcessVariableResult(result.Variable, result.Result, payLoad, mqttServer, token);
                 }
-                await Task.Delay((int)Device.CmdPeriod, token);
+
+                // 批次间的小延时，避免过载设备
+                if (variableBatches.Count > 1)
+                    await Task.Delay(delayMs, token);
             }
         }
 
@@ -306,7 +599,7 @@ namespace Plugin
 
                     if (Driver.IsConnected)
                     {
-                        foreach (var para in e.Params)
+                        foreach (var para in e.Params ?? new Dictionary<string, object>())
                         {
                             DeviceVariable? deviceVariable;
                             if (e.DeviceName == Device.DeviceName)
@@ -372,7 +665,8 @@ namespace Plugin
                     _messageService?.DeviceDisconnected(deviceName, Device);
                 }
             }
-            _messageService.OnExcRpc -= MyMqttClient_OnExcRpc;
+            if (_messageService != null)
+                _messageService.OnExcRpc -= MyMqttClient_OnExcRpc;
             _tokenSource.Cancel();
             Driver.Close();
         }
