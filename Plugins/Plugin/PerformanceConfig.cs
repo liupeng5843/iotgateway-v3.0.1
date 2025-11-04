@@ -28,7 +28,7 @@ namespace Plugin
         /// <summary>
         /// 变量数量阈值，超过此值启用优化策略
         /// </summary>
-        public static int OptimizationThreshold { get; set; } = 100;
+        public static int OptimizationThreshold { get; set; } = 15;
 
         /// <summary>
         /// 根据驱动类型获取推荐的批量大小
@@ -57,7 +57,7 @@ namespace Plugin
         {
             return driverTypeName.ToLower() switch
             {
-                var name when name.Contains("opcua") || name.Contains("uaclient") => 5,
+                var name when name.Contains("opcua") || name.Contains("uaclient") => 10,
                 var name when name.Contains("modbus") => 10,
                 var name when name.Contains("siemens") || name.Contains("s7") => 20,
                 var name when name.Contains("mitsubishi") || name.Contains("mc") => 30,

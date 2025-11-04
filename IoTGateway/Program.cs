@@ -46,7 +46,7 @@ namespace IoTGateway
                      webBuilder.UseStartup<Startup>();
                      webBuilder.UseKestrel(option =>
                      {
-                         option.ListenAnyIP(1888, l => l.UseMqtt());
+                         option.ListenAnyIP(1889, l => l.UseMqtt());
                          option.ListenAnyIP(518);
                      });
                  })

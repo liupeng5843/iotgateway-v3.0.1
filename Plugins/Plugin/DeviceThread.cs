@@ -65,7 +65,7 @@ namespace Plugin
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, $"无法创建委托 for method {methodInfo.Name}");
+                    _logger.LogError(ex, $"无法创建委托 DeviceId: {Driver.DeviceId} for method {methodInfo.Name}");
                 }
             }
 
@@ -263,7 +263,7 @@ namespace Plugin
         private async Task ReadVariablesInBatchAsync(List<DeviceVariable> variables, PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
         {
             // 按照 Method 分组，支持不同的读取方法
-            var methodGroups = variables.GroupBy(v => v.Method).ToList();
+            var methodGroups = variables.Where(x=>!string.IsNullOrEmpty(x.Method)).GroupBy(v => v.Method).ToList();
             
             foreach (var methodGroup in methodGroups)
             {

@@ -1,8 +1,12 @@
-﻿using Opc.Ua;
+﻿// 禁用本文件的可空引用检查，兼容历史代码并降低告警噪音
+#nullable disable
+using Opc.Ua;
 using Opc.Ua.Client;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Collections.Concurrent;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace OpcUaHelper
@@ -12,6 +16,18 @@ namespace OpcUaHelper
     /// </summary>
     public class OpcUaClientHelper
     {
+        // 每个 serverUrl 维护一个全局 Session 单例及引用计数，确保同一 URI 只创建一个会话
+        private sealed class SessionRef
+        {
+            public Session Session;
+            public int RefCount;
+        }
+
+        private static readonly ConcurrentDictionary<string, SessionRef> s_sessionPool = new();
+
+        // 当前实例绑定的会话键值（标准化后的 URL）
+        private string _endpointKey;
+
         #region Constructors
 
         /// <summary>
@@ -124,12 +140,32 @@ namespace OpcUaHelper
         /// <returns>The new session object.</returns>
         private async Task<Session> Connect( string serverUrl )
         {
-            // disconnect from existing session.
-            Disconnect( );
+            // 规范化 URL 作为池的键，避免大小写/尾部斜杠差异
+            var key = NormalizeEndpointKey(serverUrl);
+
+            // 如果当前实例已绑定其他会话，先释放其引用（不强制关闭全局会话）
+            ReleaseLocalSession();
 
             if (m_configuration == null)
             {
                 throw new ArgumentNullException( "_configuration" );
+            }
+
+            // 优先复用已存在且健康的会话
+            if (s_sessionPool.TryGetValue(key, out var existing))
+            {
+                var sess = existing.Session;
+                if (sess != null && sess.Connected)
+                {
+                    Interlocked.Increment(ref existing.RefCount);
+                    m_session = sess;
+                    _endpointKey = key;
+                    // 订阅 KeepAlive（允许多实例各自接收回调）
+                    m_session.KeepAlive += new KeepAliveEventHandler( Session_KeepAlive );
+                    m_IsConnected = true;
+                    DoConnectComplete( null );
+                    return m_session;
+                }
             }
 
             // select the best endpoint.
@@ -151,7 +187,13 @@ namespace OpcUaHelper
             // set up keep alive callback.
             m_session.KeepAlive += new KeepAliveEventHandler( Session_KeepAlive );
 
-            // update the client status
+            // 将新会话放入池并设置状态
+            var entry = s_sessionPool.AddOrUpdate(
+                key,
+                k => new SessionRef { Session = m_session, RefCount = 1 },
+                (k, old) => { old.Session = m_session; old.RefCount = 1; return old; });
+
+            _endpointKey = key;
             m_IsConnected = true;
 
             // raise an event.
@@ -175,12 +217,8 @@ namespace OpcUaHelper
                 m_reConnectHandler = null;
             }
 
-            // disconnect any existing session.
-            if (m_session != null)
-            {
-                m_session.Close( 10000 );
-                m_session = null;
-            }
+            // 释放当前实例对会话的引用；仅当最后一个引用释放时才真正关闭 Session
+            ReleaseLocalSession(closeIfLast: true);
 
             // update the client status
             m_IsConnected = false;
@@ -251,9 +289,9 @@ namespace OpcUaHelper
                 // raise any additional notifications.
                 m_KeepAliveComplete?.Invoke( this, e );
             }
-            catch (Exception exception)
+            catch (Exception ex)
             {
-                throw;
+                throw ex;
             }
         }
 
@@ -277,9 +315,9 @@ namespace OpcUaHelper
                 // raise any additional notifications.
                 m_ReconnectComplete?.Invoke( this, e );
             }
-            catch (Exception exception)
+            catch (Exception ex)
             {
-                throw;
+                throw ex;
             }
         }
 
@@ -1420,6 +1458,54 @@ namespace OpcUaHelper
         {
             if (!StatusCode.IsGood( status ))
                 throw new Exception( string.Format( "Invalid response from the server. (Response Status: {0})", status ) );
+        }
+
+        private static string NormalizeEndpointKey(string url)
+        {
+            try
+            {
+                var u = new Uri(url);
+                // 标准化：小写、移除尾部斜杠
+                return u.ToString().TrimEnd('/').ToLowerInvariant();
+            }
+            catch
+            {
+                return (url ?? string.Empty).Trim().TrimEnd('/').ToLowerInvariant();
+            }
+        }
+
+        // 释放当前实例与全局池之间的绑定；根据需要在最后一个引用释放时关闭会话
+        private void ReleaseLocalSession(bool closeIfLast = false)
+        {
+            if (m_session == null)
+                return;
+
+            // 取消本实例订阅的 KeepAlive 回调，避免重复通知
+            try { m_session.KeepAlive -= new KeepAliveEventHandler( Session_KeepAlive ); } catch { }
+
+            if (!string.IsNullOrEmpty(_endpointKey) && s_sessionPool.TryGetValue(_endpointKey, out var entry))
+            {
+                int left = Interlocked.Decrement(ref entry.RefCount);
+                if (left <= 0)
+                {
+                    // 最后一个引用释放时关闭并移除
+                    try
+                    {
+                        if (closeIfLast)
+                        {
+                            m_session.Close(10000);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        s_sessionPool.TryRemove(_endpointKey, out _);
+                    }
+                }
+            }
+
+            m_session = null;
+            _endpointKey = null;
         }
 
         #endregion Private Methods
