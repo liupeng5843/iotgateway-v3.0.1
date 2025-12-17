@@ -48,8 +48,8 @@ namespace Plugin
                     // 检查方法签名是否为单个读取方法：参数为 DriverAddressIoArgModel，返回值为 DriverReturnValueModel
                     var parameters = methodInfo.GetParameters();
                     var returnType = methodInfo.ReturnType;
-                    
-                    if (parameters.Length == 1 && 
+
+                    if (parameters.Length == 1 &&
                         parameters[0].ParameterType == typeof(DriverAddressIoArgModel) &&
                         returnType == typeof(DriverReturnValueModel))
                     {
@@ -108,7 +108,7 @@ namespace Plugin
                         if (Driver.IsConnected)
                         {
                             var startTime = DateTime.Now;
-                            
+
                             foreach (var group in Device.DeviceVariables
                                      .Where(x => x.ProtectType != ProtectTypeEnum.WriteOnly)
                                      .GroupBy(x => x.Alias))
@@ -174,13 +174,21 @@ namespace Plugin
                                 _messageService?.DeviceDisconnected(deviceName, Device);
                             }
 
+                            _logger.LogInformation($"Device:[{Device.DeviceName}],Start To Connect()");
+
                             if (Driver.Connect())
                             {
                                 foreach (var group in Device.DeviceVariables!.GroupBy(x => x.Alias))
                                 {
                                     var deviceName = string.IsNullOrWhiteSpace(group.Key) ? Device.DeviceName : group.Key;
                                     _messageService?.DeviceConnected(deviceName, Device);
+                                    _logger.LogInformation($"Device:[{deviceName}],Connect() Success");
                                 }
+                            }
+                            else
+                            {
+                                _logger.LogError($"Device:[{Device.DeviceName}],Connect() Failed ");
+                                await Task.Delay(5000, token); // 连接失败，等待一段时间再重试
                             }
                         }
                     }
@@ -203,12 +211,12 @@ namespace Plugin
                 return;
 
             var totalVariables = variables.Count;
-            
+
             // 优化策略选择：
             // 1. 变量数量 > 阈值 且 支持批量读取 -> 使用批量读取
             // 2. 变量数量 > 阈值 但不支持批量读取 -> 使用优化的并行读取  
             // 3. 变量数量 <= 阈值 -> 使用普通并行读取
-            
+
             if (totalVariables > PerformanceConfig.OptimizationThreshold && SupportsBlockRead())
             {
                 await ReadVariablesInBatchAsync(variables, payLoad, mqttServer, token);
@@ -251,7 +259,7 @@ namespace Plugin
             }
 
             var hasBatchSupport = supportedMethods.Any();
-            
+
             if (hasBatchSupport)
             {
                 _logger.LogInformation($"设备[{Device.DeviceName}]启用批量读取 - 变量数:{totalVariables}");
@@ -263,17 +271,17 @@ namespace Plugin
         private async Task ReadVariablesInBatchAsync(List<DeviceVariable> variables, PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
         {
             // 按照 Method 分组，支持不同的读取方法
-            var methodGroups = variables.Where(x=>!string.IsNullOrEmpty(x.Method)).GroupBy(v => v.Method).ToList();
-            
+            var methodGroups = variables.Where(x => !string.IsNullOrEmpty(x.Method)).GroupBy(v => v.Method).ToList();
+
             foreach (var methodGroup in methodGroups)
             {
                 var method = methodGroup.Key;
                 var methodVariables = methodGroup.ToList();
-                
+
                 // 尝试找到对应的批量读取方法
                 var batchMethodName = GetBatchMethodName(method);
                 var hasBatchMethod = TryGetBatchMethod(batchMethodName, out var batchMethodDelegate);
-                
+
                 if (hasBatchMethod && batchMethodDelegate != null)
                 {
                     // 使用批量读取方法
@@ -295,8 +303,8 @@ namespace Plugin
             // 使用配置中的映射规则
             var batchMethodMapping = PerformanceConfig.GetBatchMethodMappings();
 
-            return batchMethodMapping.TryGetValue(singleMethodName, out var batchMethod) 
-                ? batchMethod 
+            return batchMethodMapping.TryGetValue(singleMethodName, out var batchMethod)
+                ? batchMethod
                 : singleMethodName + "s"; // 默认规则：在方法名后加 "s"
         }
 
@@ -306,7 +314,7 @@ namespace Plugin
         private bool TryGetBatchMethod(string batchMethodName, out Func<List<DriverAddressIoArgModel>, List<DriverReturnValueModel>>? batchDelegate)
         {
             batchDelegate = null;
-            
+
             try
             {
                 var batchMethodInfo = Driver.GetType().GetMethod(batchMethodName);
@@ -315,8 +323,8 @@ namespace Plugin
                     // 检查方法签名是否正确
                     var parameters = batchMethodInfo.GetParameters();
                     var returnType = batchMethodInfo.ReturnType;
-                    
-                    if (parameters.Length == 1 && 
+
+                    if (parameters.Length == 1 &&
                         parameters[0].ParameterType == typeof(List<DriverAddressIoArgModel>) &&
                         returnType == typeof(List<DriverReturnValueModel>))
                     {
@@ -330,14 +338,14 @@ namespace Plugin
             {
                 _logger.LogDebug(ex, $"无法创建批量方法委托: {batchMethodName}");
             }
-            
+
             return false;
         }
 
         /// <summary>
         /// 执行批量读取
         /// </summary>
-        private async Task ExecuteBatchRead(List<DeviceVariable> variables, 
+        private async Task ExecuteBatchRead(List<DeviceVariable> variables,
             Func<List<DriverAddressIoArgModel>, List<DriverReturnValueModel>> batchMethod,
             PayLoad payLoad, MqttServer mqttServer, CancellationToken token)
         {
@@ -388,7 +396,7 @@ namespace Plugin
             var driverTypeName = Driver.GetType().Name;
             var batchSize = PerformanceConfig.GetRecommendedBatchSize(driverTypeName);
             var delayMs = PerformanceConfig.GetRecommendedDelay(driverTypeName);
-            
+
             var variableBatches = variables.OrderBy(x => x.Index)
                 .Select((item, index) => new { item, index })
                 .GroupBy(x => x.index / batchSize)
@@ -508,7 +516,7 @@ namespace Plugin
             var driverTypeName = Driver.GetType().Name;
             var batchSize = PerformanceConfig.GetRecommendedBatchSize(driverTypeName);
             var delayMs = PerformanceConfig.GetRecommendedDelay(driverTypeName);
-            
+
             var variableBatches = variables.OrderBy(x => x.Index)
                 .Select((item, index) => new { item, index })
                 .GroupBy(x => x.index / batchSize)

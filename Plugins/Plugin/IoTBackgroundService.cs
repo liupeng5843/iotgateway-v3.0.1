@@ -70,7 +70,8 @@ namespace Plugin
         }
         private void OnStarted()
         {
-            _ = _serviceProvider.GetRequiredService<DeviceService>();
+            var deviceService = _serviceProvider.GetRequiredService<DeviceService>();
+            deviceService.CreateDeviceThreads();
             _ = _serviceProvider.GetRequiredService<ModbusSlaveService>();
         }
     }

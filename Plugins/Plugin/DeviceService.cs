@@ -19,8 +19,6 @@ namespace Plugin
         public List<DeviceThread> DeviceThreads { get; } = new List<DeviceThread>();
         private readonly MessageService _messageService;
         private readonly MqttServer _mqttServer;
-        private readonly string _connectSetting = IoTBackgroundService.connnectSetting;
-        private readonly DBTypeEnum _dbType = IoTBackgroundService.DbType;
 
         public DeviceService(IConfiguration configRoot, DriverService driverManager, MessageService messageService,
             MqttServer mqttServer, ILogger<DeviceService> logger)
@@ -29,15 +27,13 @@ namespace Plugin
             DriverManager = driverManager;
             _messageService = messageService;
             _mqttServer = mqttServer ?? throw new ArgumentNullException(nameof(mqttServer));
-
-            CreateDeviceThreads();
         }
 
         public void CreateDeviceThreads()
         {
             try
             {
-                using (var dc = new DataContext(_connectSetting, _dbType))
+                using (var dc = new DataContext(IoTBackgroundService.connnectSetting, IoTBackgroundService.DbType))
                 {
                     var devices = dc.Set<Device>()
                                     .Where(x => x.DeviceTypeEnum == DeviceTypeEnum.Device)
@@ -88,13 +84,13 @@ namespace Plugin
             try
             {
                 _logger.LogInformation($"CreateDeviceThread Start: {device.DeviceName}");
-                using (var dc = new DataContext(_connectSetting, _dbType))
+                using (var dc = new DataContext(IoTBackgroundService.connnectSetting, IoTBackgroundService.DbType))
                 {
                     var systemConfig = dc.Set<SystemConfig>().FirstOrDefault();
                     if (systemConfig == null)
                     {
                         _logger.LogError("System configuration not found.");
-                        return;
+                        return;  
                     }
 
                     var driverInfo = DriverManager.DriverInfos

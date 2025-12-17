@@ -62,8 +62,12 @@ namespace OPC.UaClient
             }
             catch (Exception ex)
             {
-                _logger.LogInformation($"Device:[{_device}],Connect()");
+                _logger.LogError($"Device:[{_device}],Connect() Failed + {ex.ToString()}");
                 return false;
+            }
+            if(!IsConnected)
+            {
+                _logger.LogError($"Device:[{_device}],Connect() Failed 222 ");
             }
 
             return IsConnected;
