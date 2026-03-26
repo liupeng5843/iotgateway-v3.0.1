@@ -61,6 +61,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WalkingTec.Mvvm.Mvc", "Walk
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WalkingTec.Mvvm.TagHelpers.LayUI", "WalkingTec.Mvvm\WalkingTec.Mvvm.TagHelpers.LayUI\WalkingTec.Mvvm.TagHelpers.LayUI.csproj", "{8E0EE445-F777-4563-BB06-33DCC0AD00FE}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Plugin.Tests", "Plugins\Plugin.Tests\Plugin.Tests.csproj", "{C1DB6F2D-A0E2-4550-80D6-0E0CC4A5BBBF}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -151,6 +153,10 @@ Global
 		{8E0EE445-F777-4563-BB06-33DCC0AD00FE}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{8E0EE445-F777-4563-BB06-33DCC0AD00FE}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{8E0EE445-F777-4563-BB06-33DCC0AD00FE}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C1DB6F2D-A0E2-4550-80D6-0E0CC4A5BBBF}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C1DB6F2D-A0E2-4550-80D6-0E0CC4A5BBBF}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C1DB6F2D-A0E2-4550-80D6-0E0CC4A5BBBF}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C1DB6F2D-A0E2-4550-80D6-0E0CC4A5BBBF}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -179,9 +185,9 @@ Global
 		{29CE2C9D-C8E3-482C-B3E5-C5FB4D3D5125} = {A853681B-A7A5-440B-80C5-4E8B6D8AE132}
 		{CD072CB2-9A13-44C4-A111-58D2116A1C4B} = {A853681B-A7A5-440B-80C5-4E8B6D8AE132}
 		{8E0EE445-F777-4563-BB06-33DCC0AD00FE} = {A853681B-A7A5-440B-80C5-4E8B6D8AE132}
+		{C1DB6F2D-A0E2-4550-80D6-0E0CC4A5BBBF} = {D77F8FC9-420C-4135-9402-1B3FD75DF96F}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {1F219808-E6E8-4C1D-B846-41F2F7CF20FA}
 	EndGlobalSection
 EndGlobal
- 

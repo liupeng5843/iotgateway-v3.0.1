@@ -39,6 +39,93 @@ namespace Plugin
         // 在类中新增一个字典，专门记录上次强制归档的时间
         private readonly ConcurrentDictionary<string, long> _lastEnforceTimes = new();
 
+        /// <summary>
+        /// 比较两个值是否相等，支持跨数值类型比较（如 int vs long, float vs double）。
+        /// </summary>
+        private static bool ValuesEqual(object? value1, object? value2)
+        {
+            if (value1 == null && value2 == null) return true;
+            if (value1 == null || value2 == null) return false;
+            
+            // 如果类型相同，直接比较
+            if (value1.GetType() == value2.GetType())
+                return value1.Equals(value2);
+
+            // 处理数值类型的跨类型比较
+            if (IsNumericType(value1) && IsNumericType(value2))
+            {
+                try
+                {
+                    // 统一转换为 double 进行比较（处理 int/long/float/double/decimal 等）
+                    double d1 = Convert.ToDouble(value1);
+                    double d2 = Convert.ToDouble(value2);
+                    
+                    // 处理浮点精度问题
+                    if (double.IsNaN(d1) && double.IsNaN(d2)) return true;
+                    if (double.IsInfinity(d1) || double.IsInfinity(d2)) return d1.Equals(d2);
+                    
+                    // 对于浮点数，使用更宽松的容差（float 精度约 6-7 位有效数字）
+                    // 使用绝对误差和相对误差结合的方式
+                    const double absoluteEpsilon = 1e-6;  // 绝对误差
+                    const double relativeEpsilon = 1e-5;  // 相对误差
+                    
+                    double diff = Math.Abs(d1 - d2);
+                    
+                    // 如果绝对差值很小，直接认为相等
+                    if (diff < absoluteEpsilon) return true;
+                    
+                    // 否则使用相对误差
+                    double maxAbs = Math.Max(Math.Abs(d1), Math.Abs(d2));
+                    if (maxAbs > 0 && diff / maxAbs < relativeEpsilon) return true;
+                    
+                    return false;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            // 字符串比较
+            if (value1 is string s1 && value2 is string s2)
+                return s1.Equals(s2, StringComparison.Ordinal);
+
+            // 其他类型使用默认 Equals
+            return value1.Equals(value2);
+        }
+
+        /// <summary>
+        /// 判断是否为数值类型
+        /// </summary>
+        private static bool IsNumericType(object value)
+        {
+            return value is sbyte or byte or short or ushort or int or uint 
+                or long or ulong or float or double or decimal;
+        }
+
+        /// <summary>
+        /// 深拷贝 PayLoad 列表，避免引用共享导致比较失效
+        /// </summary>
+        private static List<PayLoad> DeepCopyPayLoads(List<PayLoad> source)
+        {
+            if (source == null) return null;
+            
+            var copy = new List<PayLoad>(source.Count);
+            foreach (var payload in source)
+            {
+                var newPayload = new PayLoad
+                {
+                    TS = payload.TS,
+                    DeviceStatus = payload.DeviceStatus,
+                    Values = payload.Values != null 
+                        ? new Dictionary<string, object>(payload.Values) 
+                        : null
+                };
+                copy.Add(newPayload);
+            }
+            return copy;
+        }
+
         public MessageService(ILogger<MessageService> logger)
         {
             _logger = logger;
@@ -147,7 +234,7 @@ namespace Plugin
                 // 获取上次的值快照（用于比对值变化）
                 if (!_lastTelemetrys.TryGetValue(deviceName, out var lastTelemetry))
                 {
-                    _lastTelemetrys[deviceName] = newTelemetry;
+                    _lastTelemetrys[deviceName] = DeepCopyPayLoads(newTelemetry);
                     long initTs = newTelemetry[0].TS;
                     if (initTs > 100000000000000L) initTs /= 10000;
                     _lastEnforceTimes[deviceName] = initTs; // 初始化时间(ms)
@@ -179,58 +266,54 @@ namespace Plugin
                     long enforcePeriodVal = device.EnforcePeriod; // Configured in ms
                     
                     bool isEnforcePeriod = device.EnforcePeriod > 0 && timeDiff > enforcePeriodVal;
-                    
-                    bool isValueChanged = !newPayload.Values.SequenceEqual(lastPayload.Values);
 
-                    if (isEnforcePeriod || isValueChanged)
+                    if (isEnforcePeriod)
                     {
-                        // 无论何种原因发送，都要更新值快照，以便下次比对变化
-                        _lastTelemetrys[deviceName] = newTelemetry;
-
-                        if (isEnforcePeriod)
-                        {
-                            // 只有触发了强制归档，才更新强制归档时间
-                            _lastEnforceTimes[deviceName] = currentTsMs;
-                            
-                            // 强制归档：发送全量 (changedVriablesSendModel 中已包含全量)
-                        }
-                        else
-                        {
-                            // 仅值变化：不更新 _lastEnforceTimes，让时间继续累积
-                            
-                            // 构建增量包
-                            var changedPayload = new PayLoad
-                            {
-                                TS = newPayload.TS,
-                                DeviceStatus = newPayload.DeviceStatus,
-                                Values = new Dictionary<string, object>()
-                            };
-
-                            foreach (var kvp in newPayload.Values)
-                            {
-                                if (!lastPayload.Values.TryGetValue(kvp.Key, out var oldValue) || !Equals(kvp.Value, oldValue))
-                                {
-                                    changedPayload.Values[kvp.Key] = kvp.Value;
-                                }
-                            }
-
-                            if (changedPayload.Values.Count > 0)
-                            {
-                                changedVriablesSendModel[deviceName] = new List<PayLoad> { changedPayload };
-                            }
-                            else
-                            {
-                                // 防御性代码：理论不应进入
-                                changedVriablesSendModel[deviceName] = newTelemetry;
-                            }
-                        }
+                        // 强制归档：发送全量，无需逐项比较
+                        _lastTelemetrys[deviceName] = DeepCopyPayLoads(newTelemetry);
+                        _lastEnforceTimes[deviceName] = currentTsMs;
+                        // changedVriablesSendModel 中已包含全量
                         return true;
                     }
+
+                    // 非强制归档：一次遍历完成变化检测和增量包构建
+                    var changedPayload = new PayLoad
+                    {
+                        TS = newPayload.TS,
+                        DeviceStatus = newPayload.DeviceStatus,
+                        Values = new Dictionary<string, object>()
+                    };
+
+                    // 检测新增或变化的值
+                    foreach (var kvp in newPayload.Values)
+                    {
+                        if (!lastPayload.Values.TryGetValue(kvp.Key, out var oldValue) || !ValuesEqual(kvp.Value, oldValue))
+                        {
+                            changedPayload.Values[kvp.Key] = kvp.Value;
+                        }
+                    }
+
+                    // 检测被删除的键（可选，根据业务需要）
+                    // foreach (var key in lastPayload.Values.Keys)
+                    // {
+                    //     if (!newPayload.Values.ContainsKey(key))
+                    //         changedPayload.Values[key] = null; // 标记为删除
+                    // }
+
+                    if (changedPayload.Values.Count > 0)
+                    {
+                        // 有变化才发送
+                        _lastTelemetrys[deviceName] = DeepCopyPayLoads(newTelemetry);
+                        changedVriablesSendModel[deviceName] = new List<PayLoad> { changedPayload };
+                        return true;
+                    }
+
+                    // 无变化，不发送
                 }
                 else
                 {
                     // 非 CgUpload 模式
-                    _lastTelemetrys[deviceName] = newTelemetry;
+                    _lastTelemetrys[deviceName] = DeepCopyPayLoads(newTelemetry);
                     long currentTs = newPayload.TS;
                     if (currentTs > 100000000000000L) currentTs /= 10000;
                     _lastEnforceTimes[deviceName] = currentTs;
