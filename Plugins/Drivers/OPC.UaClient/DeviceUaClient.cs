@@ -57,6 +57,14 @@ namespace OPC.UaClient
             {
                 _logger.LogInformation($"Device:[{_device}],Connect()");
 
+                // 先断开并释放旧连接，避免 KeepAlive 处理器和引用计数泄漏
+                if (_opcUaClient != null)
+                {
+                    var old = _opcUaClient;
+                    _opcUaClient = null;
+                    try { old.Disconnect(); } catch { }
+                }
+
                 _opcUaClient = new OpcUaClientHelper();
                 _opcUaClient.ConnectServer(Uri).Wait(Timeout);
             }
@@ -101,7 +109,13 @@ namespace OPC.UaClient
             try
             {
                 _logger.LogInformation($"Device:[{_device}],Dispose()");
-                _opcUaClient = null;
+                // 断开连接后再置空，确保引用计数正确递减
+                if (_opcUaClient != null)
+                {
+                    var old = _opcUaClient;
+                    _opcUaClient = null;
+                    try { old.Disconnect(); } catch { }
+                }
 
                 // Suppress finalization.
                 GC.SuppressFinalize(this);
