@@ -43,7 +43,7 @@ namespace OPC.UaClient
         }
 
         /// <summary>
-        /// 连接状态
+        /// 连接状态,test
         /// </summary>
         public bool IsConnected => _opcUaClient is { Connected: true };
 
