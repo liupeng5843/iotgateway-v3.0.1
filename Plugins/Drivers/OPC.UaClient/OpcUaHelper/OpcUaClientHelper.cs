@@ -160,7 +160,7 @@ namespace OpcUaHelper
                     Interlocked.Increment(ref existing.RefCount);
                     m_session = sess;
                     _endpointKey = key;
-                    // 订阅 KeepAlive（允许多实例各自接收回调）
+                    _isSessionOwner = false; // 复用他人创建的 Session，不负责重连
                     m_session.KeepAlive += new KeepAliveEventHandler( Session_KeepAlive );
                     m_IsConnected = true;
                     DoConnectComplete( null );
@@ -186,6 +186,7 @@ namespace OpcUaHelper
 
             // set up keep alive callback.
             m_session.KeepAlive += new KeepAliveEventHandler( Session_KeepAlive );
+            _isSessionOwner = true; // 当前实例创建了此 Session，负责重连
 
             // 将新会话放入池并设置状态
             var entry = s_sessionPool.AddOrUpdate(
@@ -270,6 +271,10 @@ namespace OpcUaHelper
                         return;
                     }
 
+                    // 只有 Session 创建者负责重连；复用者依赖 DeviceThread 轮询的 Connect() 重建
+                    if (!_isSessionOwner)
+                        return;
+
                     UpdateStatus( true, e.CurrentTime, "Reconnecting in {0}s", m_reconnectPeriod );
 
                     if (m_reConnectHandler == null)
@@ -311,6 +316,12 @@ namespace OpcUaHelper
                 m_session = (Session)m_reConnectHandler.Session;
                 m_reConnectHandler.Dispose( );
                 m_reConnectHandler = null;
+
+                // 同步更新连接池中的 Session 引用，避免后续 Connect() 误判为断开并重新建立 TCP 连接
+                if (!string.IsNullOrEmpty(_endpointKey) && s_sessionPool.TryGetValue(_endpointKey, out var entry))
+                {
+                    entry.Session = m_session;
+                }
 
                 // raise any additional notifications.
                 m_ReconnectComplete?.Invoke( this, e );
@@ -1524,6 +1535,9 @@ namespace OpcUaHelper
         private EventHandler m_KeepAliveComplete;
         private EventHandler m_ConnectComplete;
         private EventHandler<OpcUaStatusEventArgs> m_OpcStatusChange;
+        // 标记当前实例是否为该 Session 的创建者；只有创建者才允许启动重连流程，
+        // 复用池中 Session 的实例不重连，由 DeviceThread 轮询的 Connect() 自然重建。
+        private bool _isSessionOwner;
 
         private Dictionary<string, Subscription> dic_subscriptions;        // 系统所有的节点信息
 
