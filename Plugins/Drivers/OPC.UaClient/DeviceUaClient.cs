@@ -11,6 +11,7 @@ namespace OPC.UaClient
     public class DeviceUaClient : IDriver
     {
         private OpcUaClientHelper? _opcUaClient;
+        private readonly object _lock = new();
         public ILogger _logger { get; set; }
         private readonly string _device;
 
@@ -43,9 +44,9 @@ namespace OPC.UaClient
         }
 
         /// <summary>
-        /// 连接状态,test
+        /// 连接状态
         /// </summary>
-        public bool IsConnected => _opcUaClient is { Connected: true };
+        public bool IsConnected { get { lock (_lock) { return _opcUaClient is { Connected: true }; } } }
 
         /// <summary>
         /// 连接
@@ -53,32 +54,58 @@ namespace OPC.UaClient
         /// <returns></returns>
         public bool Connect()
         {
-            try
+            lock (_lock)
             {
-                _logger.LogInformation($"Device:[{_device}],Connect()");
-
-                // 先断开并释放旧连接，避免 KeepAlive 处理器和引用计数泄漏
-                if (_opcUaClient != null)
+                // 声明在 try 外，确保超时和异常两条路径都能清理
+                OpcUaClientHelper? newClient = null;
+                try
                 {
-                    var old = _opcUaClient;
-                    _opcUaClient = null;
-                    try { old.Disconnect(); } catch { }
+                    _logger.LogInformation($"Device:[{_device}],Connect()");
+
+                    // 先断开并释放旧连接，避免 KeepAlive 处理器和引用计数泄漏
+                    // 在后台断开，避免网络故障时 Disconnect() 挂起并长期持有 _lock
+                    if (_opcUaClient != null)
+                    {
+                        var old = _opcUaClient;
+                        _opcUaClient = null;
+                        Task.Run(() => { try { old.Disconnect(); } catch { } });
+                    }
+
+                    newClient = new OpcUaClientHelper();
+                    bool completed = newClient.ConnectServer(Uri).Wait(Timeout);
+                    if (!completed)
+                    {
+                        // 超时：在后台释放资源，避免 socket/连接泄漏
+                        var timedOut = newClient;
+                        newClient = null;
+                        Task.Run(() => { try { timedOut.Disconnect(); } catch { } });
+                        _logger.LogError($"Device:[{_device}],Connect() 连接超时 ({Timeout}ms)");
+                        return false;
+                    }
+
+                    _opcUaClient = newClient;
+                    newClient = null; // 所有权已转移给 _opcUaClient，不再由此处管理
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, $"Device:[{_device}],Connect() Failed");
+                    // 异常路径：newClient 可能已建立了部分连接，在后台清理
+                    if (newClient != null)
+                    {
+                        var failed = newClient;
+                        newClient = null;
+                        Task.Run(() => { try { failed.Disconnect(); } catch { } });
+                    }
+                    return false;
                 }
 
-                _opcUaClient = new OpcUaClientHelper();
-                _opcUaClient.ConnectServer(Uri).Wait(Timeout);
+                bool connected = _opcUaClient is { Connected: true };
+                if (!connected)
+                {
+                    _logger.LogError($"Device:[{_device}],Connect() 连接后状态仍为未连接");
+                }
+                return connected;
             }
-            catch (Exception ex)
-            {
-                _logger.LogError($"Device:[{_device}],Connect() Failed + {ex.ToString()}");
-                return false;
-            }
-            if(!IsConnected)
-            {
-                _logger.LogError($"Device:[{_device}],Connect() Failed 222 ");
-            }
-
-            return IsConnected;
         }
 
         /// <summary>
@@ -87,18 +114,17 @@ namespace OPC.UaClient
         /// <returns></returns>
         public bool Close()
         {
-            try
+            OpcUaClientHelper? old;
+            lock (_lock)
             {
                 _logger.LogInformation($"Device:[{_device}],Close()");
-
-                _opcUaClient?.Disconnect();
-                return !IsConnected;
+                old = _opcUaClient;
+                _opcUaClient = null;  // 锁内只做引用置空，立即释放锁
             }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, $"Device:[{_device}],Close(),Error");
-                return false;
-            }
+            // 实际断开在锁外执行，避免网络故障时 Disconnect() 挂起并阻塞读取线程
+            if (old != null)
+                Task.Run(() => { try { old.Disconnect(); } catch { } });
+            return true;
         }
 
         /// <summary>
@@ -106,24 +132,18 @@ namespace OPC.UaClient
         /// </summary>
         public void Dispose()
         {
-            try
+            OpcUaClientHelper? old;
+            lock (_lock)
             {
                 _logger.LogInformation($"Device:[{_device}],Dispose()");
-                // 断开连接后再置空，确保引用计数正确递减
-                if (_opcUaClient != null)
-                {
-                    var old = _opcUaClient;
-                    _opcUaClient = null;
-                    try { old.Disconnect(); } catch { }
-                }
+                old = _opcUaClient;
+                _opcUaClient = null;  // 锁内只做引用置空，立即释放锁
+            }
+            // 实际断开在锁外执行，避免网络故障时 Disconnect() 挂起
+            if (old != null)
+                Task.Run(() => { try { old.Disconnect(); } catch { } });
 
-                // Suppress finalization.
-                GC.SuppressFinalize(this);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, $"Device:[{_device}],Dispose(),Error");
-            }
+            GC.SuppressFinalize(this);
         }
 
 
@@ -134,8 +154,12 @@ namespace OPC.UaClient
         public List<DriverReturnValueModel> ReadNodes(List<DriverAddressIoArgModel> ioArgs)
         {
             var results = new List<DriverReturnValueModel>();
-            
-            if (!IsConnected)
+
+            // 快照模式：在锁内取引用后立即释放锁，避免在持锁时执行网络 I/O
+            OpcUaClientHelper? client;
+            lock (_lock) { client = _opcUaClient; }
+
+            if (client is not { Connected: true })
             {
                 return ioArgs.Select(arg => new DriverReturnValueModel 
                 { 
@@ -150,7 +174,7 @@ namespace OPC.UaClient
                 var nodeIds = ioArgs.Select(arg => new NodeId(WebUtility.HtmlDecode(arg.Address))).ToList();
                 
                 // 批量读取
-                var dataValues = _opcUaClient?.ReadNodes(nodeIds.ToArray());
+                var dataValues = client.ReadNodes(nodeIds.ToArray());
                 
                 if (dataValues != null)
                 {
@@ -197,12 +221,16 @@ namespace OPC.UaClient
         {
             var ret = new DriverReturnValueModel { StatusType = VaribaleStatusTypeEnum.Good };
 
-            if (IsConnected)
+            // 快照模式：在锁内取引用后立即释放锁，避免在持锁时执行网络 I/O
+            OpcUaClientHelper? client;
+            lock (_lock) { client = _opcUaClient; }
+
+            if (client is { Connected: true })
             {
                 try
                 {
                     var address = WebUtility.HtmlDecode(ioArg.Address);
-                    var dataValue = _opcUaClient?.ReadNode(new NodeId(address));
+                    var dataValue = client.ReadNode(new NodeId(address));
                     if (DataValue.IsGood(dataValue))
                         ret.Value = dataValue?.Value ?? string.Empty;
                 }

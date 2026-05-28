@@ -111,7 +111,7 @@ namespace OpcUaHelper
                 },
                 ClientConfiguration = new ClientConfiguration
                 {
-                    DefaultSessionTimeout = -1,
+                    DefaultSessionTimeout = 120000,  // 120s：兜底机制，确保孤儿会话在服务器端自动过期
                     MinSubscriptionLifetime = -1,
                 },
                 DisableHiResClock = true
@@ -188,11 +188,25 @@ namespace OpcUaHelper
             m_session.KeepAlive += new KeepAliveEventHandler( Session_KeepAlive );
             _isSessionOwner = true; // 当前实例创建了此 Session，负责重连
 
-            // 将新会话放入池并设置状态
+            // 将新会话放入池并设置状态；先捕获旧 Session 引用，factory 保持纯函数
+            Session oldSession = null;
             var entry = s_sessionPool.AddOrUpdate(
                 key,
                 k => new SessionRef { Session = m_session, RefCount = 1 },
-                (k, old) => { old.Session = m_session; old.RefCount = 1; return old; });
+                (k, old) =>
+                {
+                    // factory 可能被并发调用多次，仅捕获引用，不做 I/O
+                    if (!object.ReferenceEquals(old.Session, m_session))
+                        oldSession = old.Session;
+                    old.Session = m_session;
+                    old.RefCount = 1;
+                    return old;
+                });
+
+            // AddOrUpdate 完成后，在 factory 外关闭旧 Session，避免 I/O 在 factory 内执行
+            // 仍然需要二次检查：若并发导致 oldSession 已被别的线程替换，Close 幂等，多次调用安全
+            if (oldSession != null)
+                try { oldSession.Close(1000); } catch { }
 
             _endpointKey = key;
             m_IsConnected = true;
