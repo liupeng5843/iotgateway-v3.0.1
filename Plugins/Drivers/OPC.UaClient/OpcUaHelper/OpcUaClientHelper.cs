@@ -27,6 +27,8 @@ namespace OpcUaHelper
 
         // 当前实例绑定的会话键值（标准化后的 URL）
         private string _endpointKey;
+        // 当前实例绑定的会话池条目引用，用于确保释放时只影响本实例持有的条目
+        private SessionRef _boundSessionRef;
 
         #region Constructors
 
@@ -160,6 +162,7 @@ namespace OpcUaHelper
                     Interlocked.Increment(ref existing.RefCount);
                     m_session = sess;
                     _endpointKey = key;
+                    _boundSessionRef = existing;
                     _isSessionOwner = false; // 复用他人创建的 Session，不负责重连
                     m_session.KeepAlive += new KeepAliveEventHandler( Session_KeepAlive );
                     m_IsConnected = true;
@@ -188,25 +191,26 @@ namespace OpcUaHelper
             m_session.KeepAlive += new KeepAliveEventHandler( Session_KeepAlive );
             _isSessionOwner = true; // 当前实例创建了此 Session，负责重连
 
-            // 将新会话放入池并设置状态；先捕获旧 Session 引用，factory 保持纯函数
+            // 将新会话放入池并设置状态；替换时返回新条目对象，避免旧条目被原地复用导致计数串代
             Session oldSession = null;
+            var newEntry = new SessionRef { Session = m_session, RefCount = 1 };
             var entry = s_sessionPool.AddOrUpdate(
                 key,
-                k => new SessionRef { Session = m_session, RefCount = 1 },
+                k => newEntry,
                 (k, old) =>
                 {
                     // factory 可能被并发调用多次，仅捕获引用，不做 I/O
                     if (!object.ReferenceEquals(old.Session, m_session))
                         oldSession = old.Session;
-                    old.Session = m_session;
-                    old.RefCount = 1;
-                    return old;
+                    return newEntry;
                 });
+
+            _boundSessionRef = entry;
 
             // AddOrUpdate 完成后，在 factory 外关闭旧 Session，避免 I/O 在 factory 内执行
             // 仍然需要二次检查：若并发导致 oldSession 已被别的线程替换，Close 幂等，多次调用安全
-            if (oldSession != null)
-                try { oldSession.Close(1000); } catch { }
+            if (oldSession != null && !object.ReferenceEquals(oldSession, m_session))
+                TryCloseSessionBounded(oldSession, 1000);
 
             _endpointKey = key;
             m_IsConnected = true;
@@ -327,15 +331,21 @@ namespace OpcUaHelper
                     return;
                 }
 
+                var oldSession = m_session;
                 m_session = (Session)m_reConnectHandler.Session;
                 m_reConnectHandler.Dispose( );
                 m_reConnectHandler = null;
 
-                // 同步更新连接池中的 Session 引用，避免后续 Connect() 误判为断开并重新建立 TCP 连接
-                if (!string.IsNullOrEmpty(_endpointKey) && s_sessionPool.TryGetValue(_endpointKey, out var entry))
+                // 仅当池条目仍属于当前 helper 持有的绑定条目时才允许更新，避免跨代覆盖
+                if (!string.IsNullOrEmpty(_endpointKey) &&
+                    s_sessionPool.TryGetValue(_endpointKey, out var entry) &&
+                    object.ReferenceEquals(entry, _boundSessionRef))
                 {
                     entry.Session = m_session;
                 }
+
+                if (oldSession != null && !object.ReferenceEquals(oldSession, m_session))
+                    TryCloseSessionBounded(oldSession, 3000);
 
                 // raise any additional notifications.
                 m_ReconnectComplete?.Invoke( this, e );
@@ -1499,6 +1509,14 @@ namespace OpcUaHelper
             }
         }
 
+        private static void TryCloseSessionBounded(Session session, int timeoutMs)
+        {
+            if (session == null)
+                return;
+
+            try { session.Close(timeoutMs); } catch { }
+        }
+
         // 释放当前实例与全局池之间的绑定；根据需要在最后一个引用释放时关闭会话
         private void ReleaseLocalSession(bool closeIfLast = false)
         {
@@ -1508,29 +1526,45 @@ namespace OpcUaHelper
             // 取消本实例订阅的 KeepAlive 回调，避免重复通知
             try { m_session.KeepAlive -= new KeepAliveEventHandler( Session_KeepAlive ); } catch { }
 
-            if (!string.IsNullOrEmpty(_endpointKey) && s_sessionPool.TryGetValue(_endpointKey, out var entry))
-            {
-                int left = Interlocked.Decrement(ref entry.RefCount);
-                if (left <= 0)
-                {
-                    // 最后一个引用释放时关闭并移除
-                    try
-                    {
-                        if (closeIfLast)
-                        {
-                            m_session.Close(10000);
-                        }
-                    }
-                    catch { }
-                    finally
-                    {
-                        s_sessionPool.TryRemove(_endpointKey, out _);
-                    }
-                }
-            }
+            var localSession = m_session;
+            var localKey = _endpointKey;
+            var boundRef = _boundSessionRef;
 
             m_session = null;
             _endpointKey = null;
+            _boundSessionRef = null;
+
+            // 优先使用当前实例绑定的条目进行计数释放，防止旧实例误删新代条目
+            if (boundRef != null)
+            {
+                int left = Interlocked.Decrement(ref boundRef.RefCount);
+                if (left <= 0)
+                {
+                    if (closeIfLast)
+                        TryCloseSessionBounded(localSession, 10000);
+
+                    if (!string.IsNullOrEmpty(localKey) &&
+                        s_sessionPool.TryGetValue(localKey, out var current) &&
+                        object.ReferenceEquals(current, boundRef))
+                    {
+                        s_sessionPool.TryRemove(localKey, out _);
+                    }
+                    else
+                    {
+                        // 错配兜底：当前 key 已切换到其他代，尝试回收本地旧会话
+                        TryCloseSessionBounded(localSession, 3000);
+                    }
+                }
+                return;
+            }
+
+            // 绑定条目为空时，不修改池计数；仅在本地会话明显不是当前活动会话时做兜底关闭
+            if (string.IsNullOrEmpty(localKey) ||
+                !s_sessionPool.TryGetValue(localKey, out var currentEntry) ||
+                !object.ReferenceEquals(currentEntry.Session, localSession))
+            {
+                TryCloseSessionBounded(localSession, 3000);
+            }
         }
 
         #endregion Private Methods

@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Plugin\Plugin.csproj" />
+    <ProjectReference Include="..\Drivers\OPC.UaClient\OPC.UaClient.csproj" />
   </ItemGroup>
 
 </Project>
